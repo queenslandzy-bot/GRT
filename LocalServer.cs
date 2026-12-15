@@ -33,6 +33,7 @@ public static class LocalServer
     static readonly object startLock = new object();
     static readonly object logLock = new object();
     static string logPath;
+    static string cacheDir;
     static MethodInfo unityLog;
 
     // ------------------------------------------------------------------ entry point
@@ -65,6 +66,8 @@ public static class LocalServer
             string dir = "/storage/emulated/0/Android/data/com.fincon.angelstone/files";
             Directory.CreateDirectory(dir);
             logPath = Path.Combine(dir, "localserver.log");
+            cacheDir = Path.Combine(dir, "cdncache");
+            Directory.CreateDirectory(cacheDir);
         }
         catch { logPath = null; }
         try
@@ -173,12 +176,21 @@ public static class LocalServer
             string bodyStr = Encoding.UTF8.GetString(body);
 
             int status;
-            string json = Route(st.Port, method, target, bodyStr, out status);
+            string ctype = "application/json; charset=utf-8";
+            byte[] payload;
+            if (st.Port == CdnPort)
+            {
+                payload = Cdn(target, out status, out ctype);
+            }
+            else
+            {
+                string json = Route(st.Port, method, target, bodyStr, out status);
+                payload = Encoding.UTF8.GetBytes(json);
+            }
 
-            byte[] payload = Encoding.UTF8.GetBytes(json);
             string statusText = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Error");
             string hdr = "HTTP/1.1 " + status + " " + statusText + "\r\n" +
-                         "Content-Type: application/json; charset=utf-8\r\n" +
+                         "Content-Type: " + ctype + "\r\n" +
                          "Content-Length: " + payload.Length + "\r\n" +
                          "Connection: close\r\n\r\n";
             byte[] hb = Encoding.ASCII.GetBytes(hdr);
@@ -221,14 +233,6 @@ public static class LocalServer
         if (path.Length > 1 && path.EndsWith("/")) path = path.Substring(0, path.Length - 1);
 
         Log("HTTP " + port + " " + method + " " + target + (body.Length > 0 ? "  body=" + (body.Length > 300 ? body.Substring(0, 300) + "..." : body) : ""));
-
-        // --- CDN palsu: kita tidak punya file-nya, catat saja apa yang diminta
-        if (port == CdnPort)
-        {
-            Log("CDN REQUEST (tidak ada file): " + target);
-            status = 404;
-            return "{}";
-        }
 
         if (path == "/api/v1/system/time")
         {
@@ -273,6 +277,104 @@ public static class LocalServer
 
         Log("HTTP UNHANDLED: " + method + " " + target);
         return D("{}");
+    }
+
+    // ---------------------------------------------------------------- CDN
+    const string RealCdn = "http://cdn.fincongames.com";
+
+    static string VersionTxt()
+    {
+        // Salinan "ver" bawaan APK, tapi semua alamat server diarahkan ke 127.0.0.1.
+        string[] lines = new string[] {
+            "version=Android,1.0.0,ver.txt",
+            "version=IOS,1.0.0,ver.txt",
+            "version=Xsolla,1.0.0,ver.txt",
+            "",
+            "link_android=https://play.google.com/store/apps/details?id=com.fincon.angelstone",
+            "link_ios=https://itunes.apple.com/app/angel-stone/id926717230?mt=8",
+            "link_xsolla=https://play.google.com/store/apps/details?id=com.fincon.angelstone",
+            "",
+            "cdn=http://127.0.0.1:8080/AngelStone/re/",
+            "data_cdn=http://127.0.0.1:8080/AngelStone/data/",
+            "",
+            "notice=http://127.0.0.1:8603/Board/Notice/BoardList/",
+            "web_url=http://127.0.0.1:8610/",
+            "web_url2=http://127.0.0.1:8611/",
+            "",
+            "terms_url=https://fincongames.com/angel-stone/",
+            "terms_kor_url=http://127.0.0.1:8080/AngelStone/Terms/",
+            "cs_url=http://support.fincongames.com/hc/",
+            "",
+            "auth_base_address=http://127.0.0.1:44303",
+            "server_manager_base_address=http://127.0.0.1:8103",
+            "relay_base_address=http://127.0.0.1:8403",
+            "board_base_address=http://127.0.0.1:8603",
+            "",
+            "skip_key=113,119,127,123,124,134,93,81,85,89",
+            "",
+            "community_web_url_1=GT_Forum,WebView,Exclude,KR,https://discordapp.com/invite/g9k42u3",
+            "community_web_url_2=GT_Facebook,WebView,Include,All,https://facebook.com/AngelStoneGame",
+            "community_web_url_3=GT_Cafe_KR,WebView,Include,KR,http://cafe.naver.com/angelstonegame",
+            ""
+        };
+        return string.Join("\r\n", lines);
+    }
+
+    static byte[] Cdn(string target, out int status, out string ctype)
+    {
+        status = 200;
+        ctype = "application/octet-stream";
+        string path = target;
+        string query = "";
+        int q = path.IndexOf('?');
+        if (q >= 0) { query = path.Substring(q); path = path.Substring(0, q); }
+        Log("CDN GET " + target);
+
+        if (path.EndsWith("/version.txt", StringComparison.OrdinalIgnoreCase))
+        {
+            ctype = "text/plain; charset=utf-8";
+            return Encoding.UTF8.GetBytes(VersionTxt());
+        }
+
+        string cacheFile = null;
+        if (cacheDir != null)
+            cacheFile = Path.Combine(cacheDir, path.TrimStart('/').Replace("/", "__"));
+        try
+        {
+            if (cacheFile != null && File.Exists(cacheFile))
+            {
+                byte[] cached = File.ReadAllBytes(cacheFile);
+                Log("CDN cache hit " + path + " (" + cached.Length + "B)");
+                return cached;
+            }
+        }
+        catch (Exception e) { Log("CDN cache read error: " + e.Message); }
+
+        try
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(RealCdn + path + query);
+            req.Method = "GET";
+            req.Timeout = 20000;
+            req.ReadWriteTimeout = 60000;
+            using (WebResponse resp = req.GetResponse())
+            using (Stream rs = resp.GetResponseStream())
+            {
+                MemoryStream ms = new MemoryStream();
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = rs.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                byte[] data = ms.ToArray();
+                Log("CDN upstream OK " + path + " (" + data.Length + "B)");
+                try { if (cacheFile != null) File.WriteAllBytes(cacheFile, data); } catch { }
+                return data;
+            }
+        }
+        catch (Exception e)
+        {
+            Log("CDN upstream FAIL " + path + " : " + e.Message);
+            status = 404;
+            return Encoding.UTF8.GetBytes("{}");
+        }
     }
 
     static int ParseWorldNo(string path)
