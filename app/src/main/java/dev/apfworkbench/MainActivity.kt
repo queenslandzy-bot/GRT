@@ -197,6 +197,13 @@ private fun ArchiveScreen(vm: ApfViewModel) {
             Switch(checked = vm.onlyTextures, onCheckedChange = { vm.onlyTextures = it })
             Text("  Hanya tekstur")
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = vm.storedMode, onCheckedChange = { vm.storedMode = it })
+            Text("  Tanpa kompresi (tes)")
+        }
+        TextButton(onClick = { vm.h8Mode = (vm.h8Mode + 1) % 3 }) {
+            Text("Hash header 0x08: " + listOf("asli (default)", "nol", "FNV direktori")[vm.h8Mode])
+        }
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(enabled = !vm.busy && list.isNotEmpty(), onClick = { vm.extract(list) }, modifier = Modifier.weight(1f)) {
                 Text("Ekstrak ${list.size} ke PNG")

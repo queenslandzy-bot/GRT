@@ -31,6 +31,8 @@ class ApfViewModel(private val app: Application) : AndroidViewModel(app) {
     var apfName by mutableStateOf(""); private set
     var query by mutableStateOf("")
     var onlyTextures by mutableStateOf(true)
+    var storedMode by mutableStateOf(false)
+    var h8Mode by mutableStateOf(0)
     var selected by mutableStateOf<ApfEntry?>(null)
     var busy by mutableStateOf(false); private set
     var progress by mutableStateOf(0f); private set
@@ -204,12 +206,24 @@ class ApfViewModel(private val app: Application) : AndroidViewModel(app) {
             outputDir.mkdirs()
             val tmp = File(outputDir, src.name + ".tmp")
             val dest = File(outputDir, src.name)
+            val opts = RepackOptions(stored = storedMode, h8Mode = h8Mode)
             FileOutputStream(tmp).buffered(1 shl 20).use { out ->
-                a.repack(out, changed, File(app.cacheDir, "repack")) { progress = it }
+                a.repack(out, changed, File(app.cacheDir, "repack"), opts) { progress = it }
             }
             dest.delete()
             if (!tmp.renameTo(dest)) error("tidak bisa menulis ${dest.path}")
-            message = "Repack selesai (${changed.size} tekstur diganti).\nHasil: ${dest.path}\nBackup APF asli sebelum menimpa file game."
+            status = "Memverifikasi hasil…"
+            val raf = RandomAccessFile(dest, "r")
+            val verdict = try {
+                ApfArchive.open(raf.channel, raf).verifyAfterRepack(changed.keys)
+            } finally {
+                raf.close()
+            }
+            val h8Label = listOf("asli", "nol", "FNV direktori")[h8Mode]
+            message = "Repack selesai (${changed.size} tekstur diganti).\n" +
+                (if (verdict == null) "Verifikasi struktur: OK" else "Verifikasi GAGAL: $verdict") +
+                "\nOpsi: kompresi ${if (storedMode) "tanpa" else "zlib"}, hash 0x08 $h8Label" +
+                "\nHasil: ${dest.path}\nBackup APF asli sebelum menimpa file game."
         }
     }
 

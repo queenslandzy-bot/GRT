@@ -38,6 +38,9 @@ const val FLAG_STORED = 0
 const val FLAG_ZLIB = 1
 const val FLAG_LZMA = 2
 
+/** Opsi eksperimen repack. h8Mode: 0 = pertahankan hash header 0x08, 1 = nol, 2 = FNV direktori. */
+class RepackOptions(val stored: Boolean = false, val h8Mode: Int = 0)
+
 fun fnv1a(b: ByteArray, off: Int = 0, len: Int = b.size - off): Int {
     var h = 0x811c9dc5.toInt()
     for (i in off until off + len) {
@@ -142,13 +145,35 @@ class ApfArchive private constructor(
 
     fun find(name: String): ApfEntry? = byName[name]
 
+    /** Periksa struktur file dan isi entri [names] (dipakai setelah repack). null = OK. */
+    fun verifyAfterRepack(names: Collection<String>): String? {
+        val size = ch.size()
+        val hb = ByteBuffer.wrap(header).order(LE)
+        if (hb.getInt(56) != fnv1a(header, 0, 56)) return "hash header (0x38) salah"
+        val dirSize = hb.getInt(16).toLong() and 0xffffffffL
+        val dir = readAt(size - dirSize, dirSize.toInt())
+        if (hb.getInt(20) != fnv1a(dir)) return "hash direktori salah"
+        if (hb.getInt(12) != entries.size) return "jumlah entri tidak cocok"
+        var pos = HEADER_SIZE.toLong()
+        for (e in entries.sortedBy { it.offset }) {
+            if (e.offset != pos) return "celah atau tumpang tindih di ${e.name}"
+            pos += e.csize
+        }
+        if (pos != size - dirSize) return "data tidak berakhir tepat di awal direktori"
+        val bad = names.filter { n ->
+            val e = byName[n]
+            e == null || !runCatching { val x = read(e); x.size.toLong() == e.usize && fnv1a(x) == e.hash }.getOrDefault(false)
+        }
+        return if (bad.isEmpty()) null else "isi entri rusak: ${bad.take(3).joinToString()}"
+    }
+
     /**
      * Tulis APF baru. Entri di [edits] (nama -> pembuat isi baru) disimpan ulang dengan zlib,
      * entri lain disalin apa adanya. Urutan data dipertahankan seperti file asli.
      * Isi baru dikompres lebih dulu ke file sementara di [tmpDir] agar memori tetap hemat.
      */
-    fun repack(out: OutputStream, edits: Map<String, () -> ByteArray>, tmpDir: File, onProgress: (Float) -> Unit) {
-        class Blob(val file: File, val usize: Int, val csize: Int, val hash: Int)
+    fun repack(out: OutputStream, edits: Map<String, () -> ByteArray>, tmpDir: File, opts: RepackOptions, onProgress: (Float) -> Unit) {
+        class Blob(val file: File, val usize: Int, val csize: Int, val hash: Int, val flag: Int)
 
         tmpDir.deleteRecursively()
         tmpDir.mkdirs()
@@ -157,10 +182,10 @@ class ApfArchive private constructor(
         for ((name, producer) in edits) {
             if (name !in byName) continue
             val data = producer()
-            val comp = zlib(data)
+            val comp = if (opts.stored) data else zlib(data)
             val f = File(tmpDir, "b$done.tmp")
             f.writeBytes(comp)
-            blobs[name] = Blob(f, data.size, comp.size, fnv1a(data))
+            blobs[name] = Blob(f, data.size, comp.size, fnv1a(data), if (opts.stored) FLAG_STORED else FLAG_ZLIB)
             done++
             onProgress(0.3f * done / maxOf(1, edits.size))
         }
@@ -171,7 +196,7 @@ class ApfArchive private constructor(
         for (e in order) {
             val b = blobs[e.name]
             val ne = if (b != null) {
-                ApfEntry(e.name, pos, b.usize.toLong(), b.csize.toLong(), b.hash, e.type, FLAG_ZLIB)
+                ApfEntry(e.name, pos, b.usize.toLong(), b.csize.toLong(), b.hash, e.type, b.flag)
             } else {
                 e.copy(offset = pos)
             }
@@ -197,6 +222,10 @@ class ApfArchive private constructor(
         hb.putInt(12, entries.size)
         hb.putInt(16, dir.size)
         hb.putInt(20, fnv1a(dir))
+        when (opts.h8Mode) {
+            1 -> hb.putInt(8, 0)
+            2 -> hb.putInt(8, fnv1a(dir))
+        }
         hb.putInt(56, fnv1a(hdr, 0, 56))
 
         out.write(hdr)
